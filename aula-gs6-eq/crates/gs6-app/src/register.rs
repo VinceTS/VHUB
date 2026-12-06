@@ -1,4 +1,4 @@
-use gs6_shared::CLSID_GS6_APO_STR;
+use gs6_shared::{CLSID_GS6_APO_STR, SHM_DIR};
 use std::env;
 use std::path::PathBuf;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -61,7 +61,7 @@ pub fn register_apo() -> Result<(), String> {
         r#"
 $ErrorActionPreference = 'Stop'
 $clsid = '{clsid}'
-$dstDir = 'C:\ProgramData\AulaGS6EQ'
+$dstDir = '{dst_dir}'
 $dstDll = "$dstDir\gs6_apo.dll"
 $logFile = "$dstDir\register.log"
 New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
@@ -70,21 +70,18 @@ try {{
     Stop-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
     Copy-Item -Path '{src}' -Destination $dstDll -Force
 
-    # Cap quyen RX cho LOCAL SERVICE va AppContainer (audiodg.exe)
-    icacls $dstDir /grant '*S-1-5-19:(OI)(CI)RX' /grant '*S-1-15-2-1:(OI)(CI)RX' /grant '*S-1-15-2-2:(OI)(CI)RX' | Out-Null
+    # Cap quyen doc/ghi eq_state.shm cho ca user thuong, LOCAL SERVICE va AppContainer
+    icacls $dstDir /grant '*S-1-5-11:(OI)(CI)M' /grant '*S-1-5-19:(OI)(CI)M' /grant '*S-1-15-2-1:(OI)(CI)M' /grant '*S-1-15-2-2:(OI)(CI)M' | Out-Null
 
-    # Cho phep audiodg.exe nap APO tu bien dich
     New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio' -Force | Out-Null
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio' -Name 'DisableProtectedAudioDG' -Value 1 -Type DWord
 
-    # Dang ky COM InprocServer32
     $comKey = "HKLM:\SOFTWARE\Classes\CLSID\$clsid"
     New-Item -Path "$comKey\InprocServer32" -Force | Out-Null
     Set-ItemProperty -Path $comKey -Name '(Default)' -Value 'Aula GS6 Rust EQ APO'
     Set-ItemProperty -Path "$comKey\InprocServer32" -Name '(Default)' -Value $dstDll
     Set-ItemProperty -Path "$comKey\InprocServer32" -Name 'ThreadingModel' -Value 'Both'
 
-    # Dang ky AudioEngine\AudioProcessingObjects (5 interface, Flags = 0x0F)
     $apoKey = "HKLM:\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\$clsid"
     New-Item -Path $apoKey -Force | Out-Null
     Set-ItemProperty -Path $apoKey -Name 'FriendlyName' -Value 'Aula GS6 Rust EQ APO'
@@ -104,11 +101,12 @@ try {{
     Set-ItemProperty -Path $apoKey -Name 'APOInterface3' -Value '{{5FA00F27-ADD6-499A-8A9D-6B98521FA75B}}'
     Set-ItemProperty -Path $apoKey -Name 'APOInterface4' -Value '{{BAFE99D2-7436-44CE-9E0E-4D89AFBFFF56}}'
 
-    # Tim dung Render Endpoint cua loa Aula GS6 (VID_0D8C&PID_0334)
     $renderRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
     $targets = @(Get-ChildItem $renderRoot | Where-Object {{
+        $devState = (Get-ItemProperty -Path $_.PSPath -Name 'DeviceState' -ErrorAction SilentlyContinue).DeviceState
         $props = Get-ItemProperty -Path "$($_.PSPath)\Properties" -ErrorAction SilentlyContinue
-        ($props.PSObject.Properties.Value -join ' ') -match 'VID_0D8C&PID_0334'
+        $joined = ($props.PSObject.Properties.Value -join ' ')
+        ($devState -eq 1) -and ($joined -match 'VID_0D8C&PID_0334|AULA|GS6')
     }})
 
     $code = @'
@@ -132,6 +130,7 @@ public class Tok {{
     [Tok]::Enable('SeRestorePrivilege')
 
     $admin = New-Object System.Security.Principal.NTAccount('BUILTIN\Administrators')
+    $names = @()
     foreach ($dev in $targets) {{
         $fxSub = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($dev.PSChildName)\FxProperties"
         $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($fxSub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::TakeOwnership)
@@ -144,13 +143,25 @@ public class Tok {{
         $rk.SetAccessControl($acl); $rk.Close()
 
         $fxPath = "$($dev.PSPath)\FxProperties"
-        Remove-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},6' -ErrorAction SilentlyContinue
-        Remove-ItemProperty -Path $fxPath -Name '{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},6' -ErrorAction SilentlyContinue
-        # Gan vao khe EFX (post-mix toan he thong cho loa GS6)
-        Set-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},7' -Value $clsid
-        Set-ItemProperty -Path $fxPath -Name '{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},7' -Value @('{{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}}') -Type MultiString
+        # 2 khoa bat buoc de Windows kich hoat APO tren USB Audio (usbaudio.sys)
+        Set-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},0' -Value '{{00000000-0000-0000-0000-000000000000}}'
+        Set-ItemProperty -Path $fxPath -Name '{{1da5d803-d492-4edd-8c23-e0c0ffee7f0e}},5' -Value 0 -Type DWord
+
+        # Xoa EFX cu neu co, gan vao khe MFX (luon nhan Float32 tu Windows Mixer)
+        Remove-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},7' -ErrorAction SilentlyContinue
+        Remove-ItemProperty -Path $fxPath -Name '{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},7' -ErrorAction SilentlyContinue
+        Set-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},6' -Value $clsid
+        Set-ItemProperty -Path $fxPath -Name '{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},6' -Value @(
+            '{{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}}',
+            '{{4780004E-7133-41D8-8C74-660DADD2C0EE}}',
+            '{{B26FEB0D-EC94-477C-9494-D1AB8E753F6E}}',
+            '{{98951333-B9CD-48B1-A0A3-FF40682D73F7}}'
+        ) -Type MultiString
+
+        $p = Get-ItemProperty -Path "$($dev.PSPath)\Properties" -ErrorAction SilentlyContinue
+        $names += $p.'{{a45c254e-df1c-4efd-8020-67d146a850e0}},2'
     }}
-    "OK: matched $($targets.Count) endpoint(s)" | Out-File $logFile -Encoding utf8
+    "OK: matched $($targets.Count) -> $($names -join ', ')" | Out-File $logFile -Encoding utf8
 }} catch {{
     "ERROR: $($_.Exception.Message)" | Out-File $logFile -Encoding utf8
 }} finally {{
@@ -159,6 +170,7 @@ public class Tok {{
 }}
 "#,
         clsid = CLSID_GS6_APO_STR,
+        dst_dir = SHM_DIR,
         src = dll_src.display()
     );
 
@@ -187,13 +199,14 @@ try {{
     }}
     Remove-Item -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "HKLM:\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\$clsid" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path 'C:\ProgramData\AulaGS6EQ' -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path '{dst_dir}' -Recurse -Force -ErrorAction SilentlyContinue
 }} finally {{
     Start-Service -Name AudioEndpointBuilder -ErrorAction SilentlyContinue
     Start-Service -Name Audiosrv -ErrorAction SilentlyContinue
 }}
 "#,
-        clsid = CLSID_GS6_APO_STR
+        clsid = CLSID_GS6_APO_STR,
+        dst_dir = SHM_DIR
     );
     run_elevated_powershell(&script);
 }

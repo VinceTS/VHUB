@@ -49,10 +49,16 @@ struct Gs6Apo {
 impl Gs6Apo {
     fn new() -> Self {
         DLL_LOCKS.fetch_add(1, Ordering::Relaxed);
+        let shm = ShmHandle::open_for_apo();
+        if let Some(s) = &shm {
+            if s.is_writable() {
+                s.state().apo_instances.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         Self {
             inner: UnsafeCell::new(ApoInner {
                 engine: EqEngine::new(),
-                shm: ShmHandle::create_or_open_writer(),
+                shm,
                 channels: 2,
                 locked: false,
             }),
@@ -62,6 +68,23 @@ impl Gs6Apo {
 
 impl Drop for Gs6Apo {
     fn drop(&mut self) {
+        unsafe {
+            let inner = &mut *self.inner.get();
+            if let Some(s) = &inner.shm {
+                if s.is_writable() {
+                    let prev = s.state().apo_instances.load(Ordering::Relaxed);
+                    if prev > 0 {
+                        s.state().apo_instances.store(prev - 1, Ordering::Relaxed);
+                    }
+                    if inner.locked {
+                        let lp = s.state().apo_locked.load(Ordering::Relaxed);
+                        if lp > 0 {
+                            s.state().apo_locked.store(lp - 1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
         DLL_LOCKS.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -120,7 +143,6 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
 
     fn GetRegistrationProperties(&self) -> Result<*mut APO_REG_PROPERTIES> {
         unsafe {
-            // Struct có sẵn 1 GUID trong iidAPOInterfaceList -> cấp thêm 4 GUID cho đủ 5 interface
             let alloc_size = size_of::<APO_REG_PROPERTIES>() + 4 * size_of::<GUID>();
             let raw = CoTaskMemAlloc(alloc_size) as *mut APO_REG_PROPERTIES;
             if raw.is_null() {
@@ -164,7 +186,7 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
         unsafe {
             let inner = &mut *self.inner.get();
             if inner.shm.is_none() {
-                inner.shm = ShmHandle::create_or_open_writer();
+                inner.shm = ShmHandle::open_for_apo();
             }
         }
         Ok(())
@@ -223,14 +245,23 @@ impl IAudioProcessingObjectConfiguration_Impl for Gs6Apo_Impl {
             if wf.is_null() {
                 return Err(Error::from(E_POINTER));
             }
-            let sample_rate = (*wf).nSamplesPerSec as f32;
+            let sample_rate = (*wf).nSamplesPerSec;
             let channels = (*wf).nChannels as usize;
 
             let inner = &mut *self.inner.get();
             inner.channels = channels;
-            inner.engine.configure(sample_rate, channels);
+            inner.engine.configure(sample_rate as f32, channels);
             if inner.shm.is_none() {
-                inner.shm = ShmHandle::create_or_open_writer();
+                inner.shm = ShmHandle::open_for_apo();
+            }
+            if let Some(s) = &inner.shm {
+                if s.is_writable() {
+                    s.state().apo_sample_rate.store(sample_rate, Ordering::Relaxed);
+                    s.state().apo_channels.store(channels as u32, Ordering::Relaxed);
+                    if !inner.locked {
+                        s.state().apo_locked.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             inner.locked = true;
         }
@@ -239,7 +270,18 @@ impl IAudioProcessingObjectConfiguration_Impl for Gs6Apo_Impl {
 
     fn UnlockForProcess(&self) -> Result<()> {
         unsafe {
-            (*self.inner.get()).locked = false;
+            let inner = &mut *self.inner.get();
+            if inner.locked {
+                if let Some(s) = &inner.shm {
+                    if s.is_writable() {
+                        let lp = s.state().apo_locked.load(Ordering::Relaxed);
+                        if lp > 0 {
+                            s.state().apo_locked.store(lp - 1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                inner.locked = false;
+            }
         }
         Ok(())
     }
@@ -267,10 +309,11 @@ impl IAudioProcessingObjectRT_Impl for Gs6Apo_Impl {
                 return;
             }
 
-            (*out_prop).u32ValidFrameCount = (*in_prop).u32ValidFrameCount;
+            let frames = (*in_prop).u32ValidFrameCount;
+            (*out_prop).u32ValidFrameCount = frames;
             (*out_prop).u32BufferFlags = (*in_prop).u32BufferFlags;
 
-            if (*in_prop).u32BufferFlags != BUFFER_VALID || (*in_prop).u32ValidFrameCount == 0 {
+            if (*in_prop).u32BufferFlags != BUFFER_VALID || frames == 0 {
                 return;
             }
 
@@ -278,9 +321,12 @@ impl IAudioProcessingObjectRT_Impl for Gs6Apo_Impl {
             if let Some(shm) = &inner.shm {
                 let (ver, enabled, preamp, bands) = shm.state().read_params();
                 inner.engine.sync_from_shm(ver, enabled, preamp, &bands);
+                if shm.is_writable() {
+                    shm.state().apo_frames.fetch_add(frames, Ordering::Relaxed);
+                }
             }
 
-            let total_samples = ((*in_prop).u32ValidFrameCount as usize) * inner.channels;
+            let total_samples = (frames as usize) * inner.channels;
             let in_ptr = (*in_prop).pBuffer as *const f32;
             let out_ptr = (*out_prop).pBuffer as *mut f32;
             if in_ptr.is_null() || out_ptr.is_null() {
