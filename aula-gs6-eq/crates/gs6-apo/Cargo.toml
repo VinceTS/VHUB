@@ -1,0 +1,23 @@
+[package]
+name = "gs6-apo"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gs6-shared = { path = "../gs6-shared" }
+windows-core = "0.58"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_Media_KernelStreaming",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+]
