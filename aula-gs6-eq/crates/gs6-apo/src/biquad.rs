@@ -97,26 +97,19 @@ impl EqEngine {
     }
 
     /// Xử lý trực tiếp buffer PCM float 32-bit (không cấp phát bộ nhớ)
-    pub fn process_buffer(&mut self, input: &[f32], output: &mut [f32]) {
+    /// Xử lý trực tiếp trên 1 buffer PCM float 32-bit (không aliasing, không cấp phát)
+    pub fn process_inplace(&mut self, buf: &mut [f32]) {
         if !self.enabled {
-            if !core::ptr::eq(input.as_ptr(), output.as_ptr()) {
-                output.copy_from_slice(input);
-            }
             return;
         }
-
         let ch_count = self.channels;
-        for (in_frame, out_frame) in input
-            .chunks_exact(ch_count)
-            .zip(output.chunks_exact_mut(ch_count))
-        {
+        for frame in buf.chunks_exact_mut(ch_count) {
             for ch in 0..ch_count {
-                let mut sample = in_frame[ch] * self.preamp_linear;
+                let mut sample = frame[ch] * self.preamp_linear;
                 for band in &mut self.bands {
                     sample = band.process(sample, ch);
                 }
-                // Soft-clip nhẹ tránh méo vỡ tiếng nếu kéo bass quá cao
-                out_frame[ch] = sample.clamp(-1.0, 1.0);
+                frame[ch] = sample.clamp(-1.0, 1.0);
             }
         }
     }

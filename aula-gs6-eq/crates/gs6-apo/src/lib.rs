@@ -10,23 +10,23 @@ use gs6_shared::{ShmHandle, CLSID_GS6_APO_U128};
 use windows::core::{implement, Error, Interface, Result, GUID, HRESULT};
 use windows::Win32::Foundation::{
     BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_OUTOFMEMORY,
-    E_POINTER, S_FALSE, S_OK,
+    E_POINTER, HANDLE, S_FALSE, S_OK,
 };
 use windows::Win32::Media::Audio::Apo::{
     IAudioMediaType, IAudioProcessingObject, IAudioProcessingObjectConfiguration,
     IAudioProcessingObjectConfiguration_Impl, IAudioProcessingObjectRT,
     IAudioProcessingObjectRT_Impl, IAudioProcessingObject_Impl, IAudioSystemEffects,
-    IAudioSystemEffects_Impl, APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, APO_FLAG,
+    IAudioSystemEffects2, IAudioSystemEffects2_Impl, IAudioSystemEffects_Impl,
+    APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, APO_FLAG,
     APO_FLAG_BITSPERSAMPLE_MUST_MATCH, APO_FLAG_FRAMESPERSECOND_MUST_MATCH, APO_FLAG_INPLACE,
     APO_FLAG_SAMPLESPERFRAME_MUST_MATCH, APO_REG_PROPERTIES, BUFFER_VALID,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
-use windows::Win32::System::Com::{
-    CoTaskMemAlloc, IClassFactory, IClassFactory_Impl,
-};
+use windows::Win32::System::Com::{CoTaskMemAlloc, IClassFactory, IClassFactory_Impl};
 
 const CLSID_GS6_APO: GUID = GUID::from_u128(CLSID_GS6_APO_U128);
 const WAVE_FORMAT_IEEE_FLOAT: u32 = 0x0003;
+const APOERR_FORMAT_NOT_SUPPORTED: HRESULT = HRESULT(0x887D_0002u32 as i32);
 static DLL_LOCKS: AtomicU32 = AtomicU32::new(0);
 
 struct ApoInner {
@@ -40,10 +40,9 @@ struct ApoInner {
     IAudioProcessingObject,
     IAudioProcessingObjectRT,
     IAudioProcessingObjectConfiguration,
-    IAudioSystemEffects
+    IAudioSystemEffects2
 )]
 struct Gs6Apo {
-    // Windows đảm bảo LockForProcess / APOProcess không chạy song song trên cùng 1 instance
     inner: UnsafeCell<ApoInner>,
 }
 
@@ -88,6 +87,24 @@ fn is_float32_format(fmt: &IAudioMediaType) -> bool {
 
 impl IAudioSystemEffects_Impl for Gs6Apo_Impl {}
 
+impl IAudioSystemEffects2_Impl for Gs6Apo_Impl {
+    fn GetEffectsList(
+        &self,
+        ppeffectsids: *mut *mut GUID,
+        pceffects: *mut u32,
+        _event: HANDLE,
+    ) -> Result<()> {
+        if ppeffectsids.is_null() || pceffects.is_null() {
+            return Err(Error::from(E_POINTER));
+        }
+        unsafe {
+            *ppeffectsids = core::ptr::null_mut();
+            *pceffects = 0;
+        }
+        Ok(())
+    }
+}
+
 impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
     fn Reset(&self) -> Result<()> {
         unsafe {
@@ -103,8 +120,8 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
 
     fn GetRegistrationProperties(&self) -> Result<*mut APO_REG_PROPERTIES> {
         unsafe {
-            // Struct có mảng linh hoạt iidAPOInterfaceList: cấp thêm 3 GUID (tổng 4 interface)
-            let alloc_size = size_of::<APO_REG_PROPERTIES>() + 3 * size_of::<GUID>();
+            // Struct có sẵn 1 GUID trong iidAPOInterfaceList -> cấp thêm 4 GUID cho đủ 5 interface
+            let alloc_size = size_of::<APO_REG_PROPERTIES>() + 4 * size_of::<GUID>();
             let raw = CoTaskMemAlloc(alloc_size) as *mut APO_REG_PROPERTIES;
             if raw.is_null() {
                 return Err(Error::from(E_OUTOFMEMORY));
@@ -127,13 +144,14 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
             (*raw).u32MinOutputConnections = 1;
             (*raw).u32MaxOutputConnections = 1;
             (*raw).u32MaxInstances = u32::MAX;
-            (*raw).u32NumAPOInterfaces = 4;
+            (*raw).u32NumAPOInterfaces = 5;
 
             let iids = [
                 IAudioProcessingObject::IID,
                 IAudioProcessingObjectRT::IID,
                 IAudioProcessingObjectConfiguration::IID,
                 IAudioSystemEffects::IID,
+                IAudioSystemEffects2::IID,
             ];
             let dst_iids = core::ptr::addr_of_mut!((*raw).iidAPOInterfaceList) as *mut GUID;
             copy_nonoverlapping(iids.as_ptr(), dst_iids, iids.len());
@@ -159,7 +177,7 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
     ) -> Result<IAudioMediaType> {
         let req = prequestedinputformat.ok_or(Error::from(E_POINTER))?;
         if !is_float32_format(req) {
-            return Err(Error::from(E_INVALIDARG));
+            return Err(Error::from(APOERR_FORMAT_NOT_SUPPORTED));
         }
         Ok(req.clone())
     }
@@ -171,7 +189,7 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
     ) -> Result<IAudioMediaType> {
         let req = prequestedoutputformat.ok_or(Error::from(E_POINTER))?;
         if !is_float32_format(req) {
-            return Err(Error::from(E_INVALIDARG));
+            return Err(Error::from(APOERR_FORMAT_NOT_SUPPORTED));
         }
         Ok(req.clone())
     }
@@ -189,7 +207,10 @@ impl IAudioProcessingObjectConfiguration_Impl for Gs6Apo_Impl {
         u32numoutputconnections: u32,
         _ppoutputconnections: *const *const APO_CONNECTION_DESCRIPTOR,
     ) -> Result<()> {
-        if u32numinputconnections != 1 || u32numoutputconnections != 1 || ppinputconnections.is_null() {
+        if u32numinputconnections != 1
+            || u32numoutputconnections != 1
+            || ppinputconnections.is_null()
+        {
             return Err(Error::from(E_INVALIDARG));
         }
         unsafe {
@@ -260,10 +281,17 @@ impl IAudioProcessingObjectRT_Impl for Gs6Apo_Impl {
             }
 
             let total_samples = ((*in_prop).u32ValidFrameCount as usize) * inner.channels;
-            let in_buf = core::slice::from_raw_parts((*in_prop).pBuffer as *const f32, total_samples);
-            let out_buf = core::slice::from_raw_parts_mut((*out_prop).pBuffer as *mut f32, total_samples);
+            let in_ptr = (*in_prop).pBuffer as *const f32;
+            let out_ptr = (*out_prop).pBuffer as *mut f32;
+            if in_ptr.is_null() || out_ptr.is_null() {
+                return;
+            }
 
-            inner.engine.process_buffer(in_buf, out_buf);
+            if in_ptr != out_ptr as *const f32 {
+                copy_nonoverlapping(in_ptr, out_ptr, total_samples);
+            }
+            let out_buf = core::slice::from_raw_parts_mut(out_ptr, total_samples);
+            inner.engine.process_inplace(out_buf);
         }
     }
 
@@ -321,7 +349,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         return CLASS_E_CLASSNOTAVAILABLE;
     }
     let factory: IClassFactory = Gs6ClassFactory.into();
-    factory.query(&*riid, ppv)
+    factory.query(riid, ppv)
 }
 
 #[no_mangle]
