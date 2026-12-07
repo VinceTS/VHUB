@@ -71,7 +71,8 @@ try {{
     Copy-Item -Path '{src}' -Destination $dstDll -Force
 
     # Cap quyen doc/ghi eq_state.shm cho ca user thuong, LOCAL SERVICE va AppContainer
-    icacls $dstDir /grant '*S-1-5-11:(OI)(CI)M' /grant '*S-1-5-19:(OI)(CI)M' /grant '*S-1-15-2-1:(OI)(CI)M' /grant '*S-1-15-2-2:(OI)(CI)M' | Out-Null
+    Remove-Item -Path "$dstDir\apo_trace.log" -Force -ErrorAction SilentlyContinue
+    icacls $dstDir /grant '*S-1-1-0:(OI)(CI)RX' /grant '*S-1-5-11:(OI)(CI)M' /grant '*S-1-5-19:(OI)(CI)M' /grant '*S-1-15-2-1:(OI)(CI)M' /grant '*S-1-15-2-2:(OI)(CI)M' | Out-Null
 
     New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio' -Force | Out-Null
     Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio' -Name 'DisableProtectedAudioDG' -Value 1 -Type DWord

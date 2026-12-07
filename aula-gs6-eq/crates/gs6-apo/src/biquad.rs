@@ -95,21 +95,80 @@ impl EqEngine {
             band.set_peaking(self.sample_rate, EQ_FREQS[i], 1.41, gains[i].clamp(-12.0, 12.0));
         }
     }
-
+}
     /// Xử lý trực tiếp buffer PCM float 32-bit (không cấp phát bộ nhớ)
     /// Xử lý trực tiếp trên 1 buffer PCM float 32-bit (không aliasing, không cấp phát)
-    pub fn process_inplace(&mut self, buf: &mut [f32]) {
-        if !self.enabled {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SampleFormat {
+    Float32,
+    Int16,
+    Int24,
+    Int32,
+}
+
+impl EqEngine {
+    #[inline(always)]
+    fn filter_sample(&mut self, x: f32, ch: usize) -> f32 {
+        let mut s = x * self.preamp_linear;
+        for band in &mut self.bands {
+            s = band.process(s, ch);
+        }
+        s.clamp(-1.0, 1.0)
+    }
+
+    pub fn process_bytes(&mut self, fmt: SampleFormat, frames: usize, out_ptr: *mut u8) {
+        if !self.enabled || frames == 0 {
             return;
         }
         let ch_count = self.channels;
-        for frame in buf.chunks_exact_mut(ch_count) {
-            for ch in 0..ch_count {
-                let mut sample = frame[ch] * self.preamp_linear;
-                for band in &mut self.bands {
-                    sample = band.process(sample, ch);
+        let total = frames * ch_count;
+
+        unsafe {
+            match fmt {
+                SampleFormat::Float32 => {
+                    let buf = core::slice::from_raw_parts_mut(out_ptr as *mut f32, total);
+                    for frame in buf.chunks_exact_mut(ch_count) {
+                        for ch in 0..ch_count {
+                            frame[ch] = self.filter_sample(frame[ch], ch);
+                        }
+                    }
                 }
-                frame[ch] = sample.clamp(-1.0, 1.0);
+                SampleFormat::Int16 => {
+                    let buf = core::slice::from_raw_parts_mut(out_ptr as *mut i16, total);
+                    for frame in buf.chunks_exact_mut(ch_count) {
+                        for ch in 0..ch_count {
+                            let y = self.filter_sample(frame[ch] as f32 / 32768.0, ch);
+                            frame[ch] = (y * 32767.0) as i16;
+                        }
+                    }
+                }
+                SampleFormat::Int32 => {
+                    let buf = core::slice::from_raw_parts_mut(out_ptr as *mut i32, total);
+                    for frame in buf.chunks_exact_mut(ch_count) {
+                        for ch in 0..ch_count {
+                            let y = self.filter_sample(frame[ch] as f32 / 2_147_483_648.0, ch);
+                            frame[ch] = (y * 2_147_483_647.0) as i32;
+                        }
+                    }
+                }
+                SampleFormat::Int24 => {
+                    let buf = core::slice::from_raw_parts_mut(out_ptr, total * 3);
+                    for f in 0..frames {
+                        for ch in 0..ch_count {
+                            let idx = (f * ch_count + ch) * 3;
+                            let raw = ((buf[idx] as i32)
+                                | ((buf[idx + 1] as i32) << 8)
+                                | ((buf[idx + 2] as i32) << 16))
+                                << 8
+                                >> 8;
+                            let y = self.filter_sample(raw as f32 / 8_388_608.0, ch);
+                            let out = (y * 8_388_607.0) as i32;
+                            buf[idx] = (out & 0xFF) as u8;
+                            buf[idx + 1] = ((out >> 8) & 0xFF) as u8;
+                            buf[idx + 2] = ((out >> 16) & 0xFF) as u8;
+                        }
+                    }
+                }
             }
         }
     }

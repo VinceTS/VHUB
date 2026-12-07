@@ -1,15 +1,17 @@
 mod biquad;
 
-use biquad::EqEngine;
+use biquad::{EqEngine, SampleFormat};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr::copy_nonoverlapping;
-use core::sync::atomic::{AtomicU32, Ordering};
-use gs6_shared::{ShmHandle, CLSID_GS6_APO_U128};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use gs6_shared::{ShmHandle, CLSID_GS6_APO_U128, SHM_DIR};
+use std::fs::OpenOptions;
+use std::io::Write;
 use windows::core::{implement, Error, Interface, Result, GUID, HRESULT};
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_OUTOFMEMORY,
+    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY,
     E_POINTER, HANDLE, S_FALSE, S_OK,
 };
 use windows::Win32::Media::Audio::Apo::{
@@ -21,18 +23,91 @@ use windows::Win32::Media::Audio::Apo::{
     APO_FLAG_BITSPERSAMPLE_MUST_MATCH, APO_FLAG_FRAMESPERSECOND_MUST_MATCH, APO_FLAG_INPLACE,
     APO_FLAG_SAMPLESPERFRAME_MUST_MATCH, APO_REG_PROPERTIES, BUFFER_VALID,
 };
-use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
-use windows::Win32::System::Com::{CoTaskMemAlloc, IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Com::Marshal::{IMarshal, IMarshal_Impl};
+use windows::Win32::System::Com::{
+    CoCreateFreeThreadedMarshaler, CoTaskMemAlloc, IClassFactory, IClassFactory_Impl, IStream,
+};
 
 const CLSID_GS6_APO: GUID = GUID::from_u128(CLSID_GS6_APO_U128);
-const WAVE_FORMAT_IEEE_FLOAT: u32 = 0x0003;
+const WAVE_FORMAT_PCM: u16 = 0x0001;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const APOERR_FORMAT_NOT_SUPPORTED: HRESULT = HRESULT(0x887D_0002u32 as i32);
+
 static DLL_LOCKS: AtomicU32 = AtomicU32::new(0);
+static LOGGED_FIRST_FRAME: AtomicBool = AtomicBool::new(false);
+
+fn trace(msg: &str) {
+    let path = format!(r"{}\apo_trace.log", SHM_DIR);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct AudioFmt {
+    sample_fmt: SampleFormat,
+    sample_rate: u32,
+    channels: usize,
+    bytes_per_sample: usize,
+}
+
+fn parse_format(fmt: &IAudioMediaType) -> Option<AudioFmt> {
+    unsafe {
+        let wf = fmt.GetAudioFormat();
+        if wf.is_null() {
+            return None;
+        }
+        let tag = (*wf).wFormatTag;
+        let bits = (*wf).wBitsPerSample;
+        let sr = (*wf).nSamplesPerSec;
+        let ch = (*wf).nChannels as usize;
+        let cb = (*wf).cbSize;
+        if ch == 0 || ch > 8 || sr == 0 {
+            return None;
+        }
+
+        let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT {
+            true
+        } else if tag == WAVE_FORMAT_PCM {
+            false
+        } else if tag == WAVE_FORMAT_EXTENSIBLE && cb >= 22 {
+            // SubFormat nằm tại offset 24 tính từ đầu WAVEFORMATEXTENSIBLE
+            let sub = core::ptr::read_unaligned((wf as *const u8).add(24) as *const GUID);
+            if sub == SUBTYPE_IEEE_FLOAT {
+                true
+            } else if sub == SUBTYPE_PCM {
+                false
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+
+        let sample_fmt = match (is_float, bits) {
+            (true, 32) => SampleFormat::Float32,
+            (false, 16) => SampleFormat::Int16,
+            (false, 24) => SampleFormat::Int24,
+            (false, 32) => SampleFormat::Int32,
+            _ => return None,
+        };
+
+        Some(AudioFmt {
+            sample_fmt,
+            sample_rate: sr,
+            channels: ch,
+            bytes_per_sample: (bits / 8) as usize,
+        })
+    }
+}
 
 struct ApoInner {
     engine: EqEngine,
     shm: Option<ShmHandle>,
-    channels: usize,
+    fmt: AudioFmt,
     locked: bool,
 }
 
@@ -40,26 +115,41 @@ struct ApoInner {
     IAudioProcessingObject,
     IAudioProcessingObjectRT,
     IAudioProcessingObjectConfiguration,
-    IAudioSystemEffects2
+    IAudioSystemEffects2,
+    IMarshal
 )]
 struct Gs6Apo {
+    ftm: Option<IMarshal>,
     inner: UnsafeCell<ApoInner>,
 }
 
 impl Gs6Apo {
     fn new() -> Self {
         DLL_LOCKS.fetch_add(1, Ordering::Relaxed);
+        let ftm = unsafe { CoCreateFreeThreadedMarshaler(None).ok().and_then(|u| u.cast().ok()) };
         let shm = ShmHandle::open_for_apo();
+        trace(&format!(
+            "Gs6Apo::new ftm={} shm={} writable={}",
+            ftm.is_some(),
+            shm.is_some(),
+            shm.as_ref().map(|s| s.is_writable()).unwrap_or(false)
+        ));
         if let Some(s) = &shm {
             if s.is_writable() {
                 s.state().apo_instances.fetch_add(1, Ordering::Relaxed);
             }
         }
         Self {
+            ftm,
             inner: UnsafeCell::new(ApoInner {
                 engine: EqEngine::new(),
                 shm,
-                channels: 2,
+                fmt: AudioFmt {
+                    sample_fmt: SampleFormat::Float32,
+                    sample_rate: 48000,
+                    channels: 2,
+                    bytes_per_sample: 4,
+                },
                 locked: false,
             }),
         }
@@ -89,22 +179,110 @@ impl Drop for Gs6Apo {
     }
 }
 
+// Ủy quyền toàn bộ IMarshal sang Free-Threaded Marshaler của Windows
+impl IMarshal_Impl for Gs6Apo_Impl {
+    fn GetUnmarshalClass(
+        &self,
+        riid: *const GUID,
+        pv: *const c_void,
+        dwdestcontext: u32,
+        pvdestcontext: *const c_void,
+        mshlflags: u32,
+    ) -> Result<GUID> {
+        let ftm = self.ftm.as_ref().ok_or(Error::from(E_FAIL))?;
+        let mut cid = GUID::zeroed();
+        unsafe {
+            (Interface::vtable(ftm).GetUnmarshalClass)(
+                ftm.as_raw(),
+                riid,
+                pv,
+                dwdestcontext,
+                pvdestcontext,
+                mshlflags,
+                &mut cid,
+            )
+            .ok()?;
+        }
+        Ok(cid)
+    }
+
+    fn GetMarshalSizeMax(
+        &self,
+        riid: *const GUID,
+        pv: *const c_void,
+        dwdestcontext: u32,
+        pvdestcontext: *const c_void,
+        mshlflags: u32,
+    ) -> Result<u32> {
+        let ftm = self.ftm.as_ref().ok_or(Error::from(E_FAIL))?;
+        let mut size = 0u32;
+        unsafe {
+            (Interface::vtable(ftm).GetMarshalSizeMax)(
+                ftm.as_raw(),
+                riid,
+                pv,
+                dwdestcontext,
+                pvdestcontext,
+                mshlflags,
+                &mut size,
+            )
+            .ok()?;
+        }
+        Ok(size)
+    }
+
+    fn MarshalInterface(
+        &self,
+        pstm: Option<&IStream>,
+        riid: *const GUID,
+        pv: *const c_void,
+        dwdestcontext: u32,
+        pvdestcontext: *const c_void,
+        mshlflags: u32,
+    ) -> Result<()> {
+        let ftm = self.ftm.as_ref().ok_or(Error::from(E_FAIL))?;
+        let stm = pstm.map_or(core::ptr::null_mut(), |s| s.as_raw());
+        unsafe {
+            (Interface::vtable(ftm).MarshalInterface)(
+                ftm.as_raw(),
+                stm,
+                riid,
+                pv,
+                dwdestcontext,
+                pvdestcontext,
+                mshlflags,
+            )
+            .ok()
+        }
+    }
+
+    fn UnmarshalInterface(
+        &self,
+        pstm: Option<&IStream>,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> Result<()> {
+        let ftm = self.ftm.as_ref().ok_or(Error::from(E_FAIL))?;
+        let stm = pstm.map_or(core::ptr::null_mut(), |s| s.as_raw());
+        unsafe { (Interface::vtable(ftm).UnmarshalInterface)(ftm.as_raw(), stm, riid, ppv).ok() }
+    }
+
+    fn ReleaseMarshalData(&self, pstm: Option<&IStream>) -> Result<()> {
+        let ftm = self.ftm.as_ref().ok_or(Error::from(E_FAIL))?;
+        let stm = pstm.map_or(core::ptr::null_mut(), |s| s.as_raw());
+        unsafe { (Interface::vtable(ftm).ReleaseMarshalData)(ftm.as_raw(), stm).ok() }
+    }
+
+    fn DisconnectObject(&self, dwreserved: u32) -> Result<()> {
+        let ftm = self.ftm.as_ref().ok_or(Error::from(E_FAIL))?;
+        unsafe { (Interface::vtable(ftm).DisconnectObject)(ftm.as_raw(), dwreserved).ok() }
+    }
+}
+
 fn write_wide_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
     dst.fill(0);
     for (slot, ch) in dst.iter_mut().take(N - 1).zip(s.encode_utf16()) {
         *slot = ch;
-    }
-}
-
-fn is_float32_format(fmt: &IAudioMediaType) -> bool {
-    unsafe {
-        let wf = fmt.GetAudioFormat();
-        if wf.is_null() {
-            return false;
-        }
-        let tag = (*wf).wFormatTag as u32;
-        let bits = (*wf).wBitsPerSample;
-        bits == 32 && (tag == WAVE_FORMAT_IEEE_FLOAT || tag == WAVE_FORMAT_EXTENSIBLE)
     }
 }
 
@@ -132,7 +310,7 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
     fn Reset(&self) -> Result<()> {
         unsafe {
             let inner = &mut *self.inner.get();
-            inner.engine.configure(48000.0, inner.channels);
+            inner.engine.configure(inner.fmt.sample_rate as f32, inner.fmt.channels);
         }
         Ok(())
     }
@@ -182,7 +360,8 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
         }
     }
 
-    fn Initialize(&self, _cbdatasize: u32, _pbydata: *const u8) -> Result<()> {
+    fn Initialize(&self, cbdatasize: u32, _pbydata: *const u8) -> Result<()> {
+        trace(&format!("Initialize cb={}", cbdatasize));
         unsafe {
             let inner = &mut *self.inner.get();
             if inner.shm.is_none() {
@@ -194,30 +373,46 @@ impl IAudioProcessingObject_Impl for Gs6Apo_Impl {
 
     fn IsInputFormatSupported(
         &self,
-        _poppositeformat: Option<&IAudioMediaType>,
+        poppositeformat: Option<&IAudioMediaType>,
         prequestedinputformat: Option<&IAudioMediaType>,
     ) -> Result<IAudioMediaType> {
         let req = prequestedinputformat.ok_or(Error::from(E_POINTER))?;
-        if !is_float32_format(req) {
+        let Some(req_f) = parse_format(req) else {
+            trace("IsInputFormatSupported: REJECT unsupported");
             return Err(Error::from(APOERR_FORMAT_NOT_SUPPORTED));
+        };
+        if let Some(opp) = poppositeformat {
+            if parse_format(opp) != Some(req_f) {
+                trace(&format!("IsInputFormatSupported: REJECT mismatch {:?}", req_f));
+                return Err(Error::from(APOERR_FORMAT_NOT_SUPPORTED));
+            }
         }
+        trace(&format!("IsInputFormatSupported: OK {:?}", req_f));
         Ok(req.clone())
     }
 
     fn IsOutputFormatSupported(
         &self,
-        _poppositeformat: Option<&IAudioMediaType>,
+        poppositeformat: Option<&IAudioMediaType>,
         prequestedoutputformat: Option<&IAudioMediaType>,
     ) -> Result<IAudioMediaType> {
         let req = prequestedoutputformat.ok_or(Error::from(E_POINTER))?;
-        if !is_float32_format(req) {
+        let Some(req_f) = parse_format(req) else {
+            trace("IsOutputFormatSupported: REJECT unsupported");
             return Err(Error::from(APOERR_FORMAT_NOT_SUPPORTED));
+        };
+        if let Some(opp) = poppositeformat {
+            if parse_format(opp) != Some(req_f) {
+                trace(&format!("IsOutputFormatSupported: REJECT mismatch {:?}", req_f));
+                return Err(Error::from(APOERR_FORMAT_NOT_SUPPORTED));
+            }
         }
+        trace(&format!("IsOutputFormatSupported: OK {:?}", req_f));
         Ok(req.clone())
     }
 
     fn GetInputChannelCount(&self) -> Result<u32> {
-        unsafe { Ok((*self.inner.get()).channels as u32) }
+        unsafe { Ok((*self.inner.get()).fmt.channels as u32) }
     }
 }
 
@@ -241,23 +436,19 @@ impl IAudioProcessingObjectConfiguration_Impl for Gs6Apo_Impl {
                 return Err(Error::from(E_POINTER));
             }
             let fmt = (*desc).pFormat.as_ref().ok_or(Error::from(E_POINTER))?;
-            let wf = fmt.GetAudioFormat();
-            if wf.is_null() {
-                return Err(Error::from(E_POINTER));
-            }
-            let sample_rate = (*wf).nSamplesPerSec;
-            let channels = (*wf).nChannels as usize;
+            let parsed = parse_format(fmt).ok_or(Error::from(APOERR_FORMAT_NOT_SUPPORTED))?;
+            trace(&format!("LockForProcess: OK {:?}", parsed));
 
             let inner = &mut *self.inner.get();
-            inner.channels = channels;
-            inner.engine.configure(sample_rate as f32, channels);
+            inner.fmt = parsed;
+            inner.engine.configure(parsed.sample_rate as f32, parsed.channels);
             if inner.shm.is_none() {
                 inner.shm = ShmHandle::open_for_apo();
             }
             if let Some(s) = &inner.shm {
                 if s.is_writable() {
-                    s.state().apo_sample_rate.store(sample_rate, Ordering::Relaxed);
-                    s.state().apo_channels.store(channels as u32, Ordering::Relaxed);
+                    s.state().apo_sample_rate.store(parsed.sample_rate, Ordering::Relaxed);
+                    s.state().apo_channels.store(parsed.channels as u32, Ordering::Relaxed);
                     if !inner.locked {
                         s.state().apo_locked.fetch_add(1, Ordering::Relaxed);
                     }
@@ -317,6 +508,10 @@ impl IAudioProcessingObjectRT_Impl for Gs6Apo_Impl {
                 return;
             }
 
+            if !LOGGED_FIRST_FRAME.swap(true, Ordering::Relaxed) {
+                trace(&format!("APOProcess: FIRST VALID FRAME count={}", frames));
+            }
+
             let inner = &mut *self.inner.get();
             if let Some(shm) = &inner.shm {
                 let (ver, enabled, preamp, bands) = shm.state().read_params();
@@ -326,18 +521,17 @@ impl IAudioProcessingObjectRT_Impl for Gs6Apo_Impl {
                 }
             }
 
-            let total_samples = (frames as usize) * inner.channels;
-            let in_ptr = (*in_prop).pBuffer as *const f32;
-            let out_ptr = (*out_prop).pBuffer as *mut f32;
+            let in_ptr = (*in_prop).pBuffer as *const u8;
+            let out_ptr = (*out_prop).pBuffer as *mut u8;
             if in_ptr.is_null() || out_ptr.is_null() {
                 return;
             }
 
-            if in_ptr != out_ptr as *const f32 {
-                copy_nonoverlapping(in_ptr, out_ptr, total_samples);
+            let byte_len = (frames as usize) * inner.fmt.channels * inner.fmt.bytes_per_sample;
+            if in_ptr != out_ptr as *const u8 {
+                copy_nonoverlapping(in_ptr, out_ptr, byte_len);
             }
-            let out_buf = core::slice::from_raw_parts_mut(out_ptr, total_samples);
-            inner.engine.process_inplace(out_buf);
+            inner.engine.process_bytes(inner.fmt.sample_fmt, frames as usize, out_ptr);
         }
     }
 
@@ -387,6 +581,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
+    trace("DllGetClassObject called");
     if rclsid.is_null() || riid.is_null() || ppv.is_null() {
         return E_POINTER;
     }
