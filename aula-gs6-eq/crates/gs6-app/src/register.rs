@@ -65,13 +65,12 @@ $dstDir = '{dst_dir}'
 $dstDll = "$dstDir\gs6_apo.dll"
 $logFile = "$dstDir\register.log"
 New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+Remove-Item -Path "$dstDir\apo_trace.log" -Force -ErrorAction SilentlyContinue
 
 try {{
     Stop-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
     Copy-Item -Path '{src}' -Destination $dstDll -Force
 
-    # Cap quyen doc/ghi eq_state.shm cho ca user thuong, LOCAL SERVICE va AppContainer
-    Remove-Item -Path "$dstDir\apo_trace.log" -Force -ErrorAction SilentlyContinue
     icacls $dstDir /grant '*S-1-1-0:(OI)(CI)RX' /grant '*S-1-5-11:(OI)(CI)M' /grant '*S-1-5-19:(OI)(CI)M' /grant '*S-1-15-2-1:(OI)(CI)M' /grant '*S-1-15-2-2:(OI)(CI)M' | Out-Null
 
     New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio' -Force | Out-Null
@@ -133,7 +132,8 @@ public class Tok {{
     $admin = New-Object System.Security.Principal.NTAccount('BUILTIN\Administrators')
     $names = @()
     foreach ($dev in $targets) {{
-        $fxSub = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($dev.PSChildName)\FxProperties"
+        $epId = $dev.PSChildName
+        $fxSub = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$epId\FxProperties"
         $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($fxSub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::TakeOwnership)
         if ($null -eq $rk) {{ continue }}
         $acl = $rk.GetAccessControl(); $acl.SetOwner($admin); $rk.SetAccessControl($acl); $rk.Close()
@@ -143,21 +143,26 @@ public class Tok {{
         $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($admin, 'FullControl', 'Allow')))
         $rk.SetAccessControl($acl); $rk.Close()
 
+        # Sao luu FxProperties goc truoc khi ghi de (chi luu 1 lan)
+        $bakFile = "$dstDir\fx_backup_$epId.reg"
+        if (-not (Test-Path $bakFile)) {{
+            reg.exe export "HKLM\$fxSub" $bakFile /y | Out-Null
+        }}
+
         $fxPath = "$($dev.PSPath)\FxProperties"
-        # 2 khoa bat buoc de Windows kich hoat APO tren USB Audio (usbaudio.sys)
+        # Xoa toan bo gia tri APO cu de tranh xung dot SFX/MFX/CompositeFX
+        $cur = Get-ItemProperty -Path $fxPath
+        foreach ($prop in $cur.PSObject.Properties) {{
+            if ($prop.Name -like '{{*}}*') {{
+                Remove-ItemProperty -Path $fxPath -Name $prop.Name -ErrorAction SilentlyContinue
+            }}
+        }}
+
+        # Cau hinh sach theo kieu LFX (pre-mix) + Disable_SysFx = 0
+        Set-ItemProperty -Path $fxPath -Name '{{b725f130-47ef-101a-a5f1-02608c9eebac}},10' -Value 'Aula GS6 Rust EQ APO'
         Set-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},0' -Value '{{00000000-0000-0000-0000-000000000000}}'
         Set-ItemProperty -Path $fxPath -Name '{{1da5d803-d492-4edd-8c23-e0c0ffee7f0e}},5' -Value 0 -Type DWord
-
-        # Xoa EFX cu neu co, gan vao khe MFX (luon nhan Float32 tu Windows Mixer)
-        Remove-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},7' -ErrorAction SilentlyContinue
-        Remove-ItemProperty -Path $fxPath -Name '{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},7' -ErrorAction SilentlyContinue
-        Set-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},6' -Value $clsid
-        Set-ItemProperty -Path $fxPath -Name '{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},6' -Value @(
-            '{{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}}',
-            '{{4780004E-7133-41D8-8C74-660DADD2C0EE}}',
-            '{{B26FEB0D-EC94-477C-9494-D1AB8E753F6E}}',
-            '{{98951333-B9CD-48B1-A0A3-FF40682D73F7}}'
-        ) -Type MultiString
+        Set-ItemProperty -Path $fxPath -Name '{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},1' -Value $clsid
 
         $p = Get-ItemProperty -Path "$($dev.PSPath)\Properties" -ErrorAction SilentlyContinue
         $names += $p.'{{a45c254e-df1c-4efd-8020-67d146a850e0}},2'
@@ -183,24 +188,39 @@ pub fn unregister_apo() {
     let script = format!(
         r#"
 $clsid = '{clsid}'
+$dstDir = '{dst_dir}'
 try {{
     Stop-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
     $renderRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
     Get-ChildItem $renderRoot | ForEach-Object {{
+        $epId = $_.PSChildName
         $fxPath = "$($_.PSPath)\FxProperties"
-        foreach ($idx in @('6', '7')) {{
-            $kClsid = "{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},$idx"
-            $kMode  = "{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},$idx"
-            $val = (Get-ItemProperty -Path $fxPath -Name $kClsid -ErrorAction SilentlyContinue).$kClsid
-            if ($val -eq $clsid) {{
-                Remove-ItemProperty -Path $fxPath -Name $kClsid -ErrorAction SilentlyContinue
-                Remove-ItemProperty -Path $fxPath -Name $kMode -ErrorAction SilentlyContinue
+        $bakFile = "$dstDir\fx_backup_$epId.reg"
+        if (Test-Path $bakFile) {{
+            $cur = Get-ItemProperty -Path $fxPath -ErrorAction SilentlyContinue
+            if ($null -ne $cur) {{
+                foreach ($prop in $cur.PSObject.Properties) {{
+                    if ($prop.Name -like '{{*}}*') {{
+                        Remove-ItemProperty -Path $fxPath -Name $prop.Name -ErrorAction SilentlyContinue
+                    }}
+                }}
+            }}
+            reg.exe import $bakFile | Out-Null
+        }} else {{
+            foreach ($idx in @('1', '2', '5', '6', '7')) {{
+                $kClsid = "{{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}},$idx"
+                $kMode  = "{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},$idx"
+                $val = (Get-ItemProperty -Path $fxPath -Name $kClsid -ErrorAction SilentlyContinue).$kClsid
+                if ($val -eq $clsid) {{
+                    Remove-ItemProperty -Path $fxPath -Name $kClsid -ErrorAction SilentlyContinue
+                    Remove-ItemProperty -Path $fxPath -Name $kMode -ErrorAction SilentlyContinue
+                }}
             }}
         }}
     }}
     Remove-Item -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "HKLM:\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\$clsid" -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path '{dst_dir}' -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $dstDir -Recurse -Force -ErrorAction SilentlyContinue
 }} finally {{
     Start-Service -Name AudioEndpointBuilder -ErrorAction SilentlyContinue
     Start-Service -Name Audiosrv -ErrorAction SilentlyContinue
