@@ -117,7 +117,6 @@ struct ApoInner {
     IAudioProcessingObjectConfiguration,
     IAudioSystemEffects,
     IAudioSystemEffects2,
-    IMarshal
 )]
 struct Gs6Apo {
     ftm: Option<IMarshal>,
@@ -126,35 +125,36 @@ struct Gs6Apo {
 
 impl Gs6Apo {
     fn new() -> Self {
-        DLL_LOCKS.fetch_add(1, Ordering::Relaxed);
-        let ftm = unsafe { CoCreateFreeThreadedMarshaler(None).ok().and_then(|u| u.cast().ok()) };
-        let shm = ShmHandle::open_for_apo();
-        trace(&format!(
-            "Gs6Apo::new ftm={} shm={} writable={}",
-            ftm.is_some(),
-            shm.is_some(),
-            shm.as_ref().map(|s| s.is_writable()).unwrap_or(false)
-        ));
-        if let Some(s) = &shm {
-            if s.is_writable() {
-                s.state().apo_instances.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        Self {
-            ftm,
-            inner: UnsafeCell::new(ApoInner {
-                engine: EqEngine::new(),
-                shm,
-                fmt: AudioFmt {
-                    sample_fmt: SampleFormat::Float32,
-                    sample_rate: 48000,
-                    channels: 2,
-                    bytes_per_sample: 4,
-                },
-                locked: false,
-            }),
+    DLL_LOCKS.fetch_add(1, Ordering::Relaxed);
+    trace("Gs6Apo::new enter");
+    let shm = std::panic::catch_unwind(ShmHandle::open_for_apo).unwrap_or_else(|_| {
+        trace("Gs6Apo::new ShmHandle PANIC!");
+        None
+    });
+    trace(&format!(
+        "Gs6Apo::new shm={} writable={}",
+        shm.is_some(),
+        shm.as_ref().map(|s| s.is_writable()).unwrap_or(false)
+    ));
+    if let Some(s) = &shm {
+        if s.is_writable() {
+            s.state().apo_instances.fetch_add(1, Ordering::Relaxed);
         }
     }
+    Self {
+        inner: UnsafeCell::new(ApoInner {
+            engine: EqEngine::new(),
+            shm,
+            fmt: AudioFmt {
+                sample_fmt: SampleFormat::Float32,
+                sample_rate: 48000,
+                channels: 2,
+                bytes_per_sample: 4,
+            },
+            locked: false,
+        }),
+    }
+}
 }
 
 impl Drop for Gs6Apo {
@@ -560,9 +560,14 @@ impl IClassFactory_Impl for Gs6ClassFactory_Impl {
         }
         unsafe {
             *ppvobject = core::ptr::null_mut();
-            trace(&format!("CreateInstance riid={:?}", *riid));
+            trace(&format!(
+                "CreateInstance riid={:?} outer={}",
+                *riid,
+                punkouter.is_some()
+            ));
         }
         if punkouter.is_some() {
+            trace("CreateInstance rejected: CLASS_E_NOAGGREGATION");
             return Err(Error::from(CLASS_E_NOAGGREGATION));
         }
         let apo: IAudioProcessingObject = Gs6Apo::new().into();
