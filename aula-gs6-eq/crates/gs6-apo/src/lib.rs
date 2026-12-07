@@ -115,6 +115,7 @@ struct ApoInner {
     IAudioProcessingObject,
     IAudioProcessingObjectRT,
     IAudioProcessingObjectConfiguration,
+    IAudioSystemEffects,
     IAudioSystemEffects2,
     IMarshal
 )]
@@ -557,12 +558,17 @@ impl IClassFactory_Impl for Gs6ClassFactory_Impl {
         if ppvobject.is_null() || riid.is_null() {
             return Err(Error::from(E_POINTER));
         }
-        unsafe { *ppvobject = core::ptr::null_mut() };
+        unsafe {
+            *ppvobject = core::ptr::null_mut();
+            trace(&format!("CreateInstance riid={:?}", *riid));
+        }
         if punkouter.is_some() {
             return Err(Error::from(CLASS_E_NOAGGREGATION));
         }
         let apo: IAudioProcessingObject = Gs6Apo::new().into();
-        unsafe { apo.query(riid, ppvobject).ok() }
+        let hr = unsafe { apo.query(riid, ppvobject) };
+        trace(&format!("CreateInstance hr=0x{:08X}", hr.0 as u32));
+        hr.ok()
     }
 
     fn LockServer(&self, flock: BOOL) -> Result<()> {
